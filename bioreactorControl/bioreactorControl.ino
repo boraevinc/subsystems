@@ -32,12 +32,17 @@ const int PIN_BASE   = D6;
 const float KP = 0.8;              // stirring: PWM per RPM of error
 const float KI = 5.5;              // stirring: PWM per RPM of error, per second
 
-const float VOLTS_AT_PH7 = 2.00;   // pH calibration (measure with ph_simple)
-const float VOLTS_AT_PH4 = 1.14;
+// Temperature calibration: two points, like pH. Put the thermistor and a
+// thermometer in cool water, wait, write down "TempRaw" and the thermometer.
+// Repeat in warm water. Until measured, raw = true (no correction).
+const float RAW_LOW  = 29.06, TRUE_LOW  = 28.0;   // cool water: TempRaw, thermometer
+const float RAW_HIGH = 39.91, TRUE_HIGH = 31.3;   // warm water: TempRaw, thermometer
+
+const float VOLTS_AT_PH7 = 1.604;   // pH calibration: read "pHVolts" from THIS sketch's
+const float VOLTS_AT_PH4 = 0.240;   // status line (not ph_simple - it scales volts differently)
 const float PH_BAND = 0.2;         // pH: close enough, don't dose
 const int   DOSE_MS = 500;         // how long one squirt runs
-const long  WAIT_MS = 30000;       // time to mix after a squirt
-const float MIN_RPM_TO_DOSE = 100; // only dose while stirring, so the squirt mixes in
+const long  WAIT_MS = 10000;       // time to mix after a squirt
 
 // ---------- Targets (0 = off) ----------
 float tempTarget = 0;
@@ -45,7 +50,7 @@ float rpmTarget  = 0;
 float phTarget   = 0;
 
 // ---------- Readings (kept for printing) ----------
-float temp = 0, rpm = 0, ph = 0;
+float temp = 0, tempRaw = 0, rpm = 0, ph = 0, phVolts = 0;
 int   pwm = 0;
 bool  heaterOn = false;
 int   pump = 0;                    // -1 acid, 1 alkali, 0 none (this second)
@@ -63,13 +68,20 @@ unsigned long lastSlow = 0;
 void IRAM_ATTR onPulse() { pulses++; }
 
 // ================= HEATING =================
-float readTemp() {
+// Uncorrected reading from the thermistor formula.
+float readTempRaw() {
   long sum = 0;
   for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(PIN_THERM);
   float mv = sum / 32.0;
   float r = 10000.0 * mv / (3300.0 - mv);                     // divider -> ohms
   float kelvin = 1.0 / (1.0 / 298.15 + log(r / 10000.0) / 4220.0);
-  return kelvin - 273.15 - 1.3;                              // -1.3 calibration
+  return kelvin - 273.15;
+}
+
+// Straight line through the two calibration points.
+float readTemp() {
+  tempRaw = readTempRaw();
+  return TRUE_LOW + (tempRaw - RAW_LOW) * (TRUE_HIGH - TRUE_LOW) / (RAW_HIGH - RAW_LOW);
 }
 
 void heating() {
@@ -105,25 +117,26 @@ void stirring() {
 float readPH() {
   long sum = 0;
   for (int i = 0; i < 32; i++) sum += analogReadMilliVolts(PIN_PH);
-  float v = sum / 32.0 / 1000.0;
-  return 7.0 + (v - VOLTS_AT_PH7) * 3.0 / (VOLTS_AT_PH7 - VOLTS_AT_PH4);
+  phVolts = sum / 32.0 / 1000.0;
+  return 7.0 + (phVolts - VOLTS_AT_PH7) * 3.0 / (VOLTS_AT_PH7 - VOLTS_AT_PH4);
 }
 
-// Blocks for DOSE_MS. That's fine: the motor keeps its speed and the
-// heater keeps its state while the pump runs.
+// Same as ph_simple: ramp up over 0.3 s, run, ramp down (soft start).
+// Blocks for ~DOSE_MS + 0.6 s. That's fine: the motor keeps its speed and
+// the heater keeps its state while the pump runs.
 void squirt(int pin) {
-  digitalWrite(pin, HIGH);
+  for (int i = 1; i <= 10; i++) { ledcWrite(pin, 255 * i / 10); delay(30); }
   delay(DOSE_MS);
-  digitalWrite(pin, LOW);
+  for (int i = 9; i >= 0; i--)  { ledcWrite(pin, 255 * i / 10); delay(30); }
   lastDose = millis();
 }
 
 void phControl() {
   ph = readPH();
   pump = 0;
-  if (phTarget > 0 && rpm > MIN_RPM_TO_DOSE && millis() - lastDose > WAIT_MS) {
-    if (ph > phTarget + PH_BAND)      { squirt(PIN_ACID); pump = -1; }
-    else if (ph < phTarget - PH_BAND) { squirt(PIN_BASE); pump = 1; }
+  if (phTarget > 0 && millis() - lastDose > WAIT_MS) {
+    if (ph > phTarget + PH_BAND)      { Serial.println("# acid pump activates"); squirt(PIN_ACID); pump = -1; }
+    else if (ph < phTarget - PH_BAND) { Serial.println("# alkali pump activates"); squirt(PIN_BASE); pump = 1; }
   }
 }
 
@@ -138,12 +151,15 @@ void readSerial(Stream &port) {
   float v = line.substring(1).toFloat();
   if      (c == 't') tempTarget = (v <= 0) ? 0 : constrain(v, 25, 35);
   else if (c == 'r') rpmTarget  = (v <= 0) ? 0 : constrain(v, 500, 1500);
-  else if (c == 'p') phTarget   = (v <= 0) ? 0 : constrain(v, 3, 7);
+  else if (c == 'p') { phTarget = (v <= 0) ? 0 : constrain(v, 3, 7); lastDose = millis() - WAIT_MS - 1; }  // new target: first squirt right away
   else if (c == 'x') { tempTarget = 0; rpmTarget = 0; phTarget = 0; }
+  else { port.println("# commands: t <C> | r <RPM> | p <pH> | x"); return; }
+  Serial.print("# got: "); Serial.println(line);   // confirms the command arrived (from USB or ESP32)
 }
 
 void printStatus(Print &out) {
   out.print("Temp:");        out.print(temp, 2);
+  out.print(",TempRaw:");    out.print(tempRaw, 2);
   out.print(",TempTarget:"); out.print(tempTarget, 1);
   out.print(",Heater:");     out.print(heaterOn ? 1 : 0);
   out.print(",RPM:");        out.print(rpm, 0);
@@ -151,6 +167,7 @@ void printStatus(Print &out) {
   out.print(",PWM:");        out.print(pwm);
   out.print(",pH:");         out.print(ph, 2);
   out.print(",pHTarget:");   out.print(phTarget, 1);
+  out.print(",pHVolts:");    out.print(phVolts, 3);
   out.print(",Pump:");       out.println(pump);
 }
 
@@ -159,6 +176,10 @@ void setup() {
   pinMode(PIN_HEATER, OUTPUT);  digitalWrite(PIN_HEATER, LOW);
   pinMode(PIN_ACID, OUTPUT);    digitalWrite(PIN_ACID, LOW);
   pinMode(PIN_BASE, OUTPUT);    digitalWrite(PIN_BASE, LOW);
+  ledcAttach(PIN_ACID, 1000, 8);     // pumps: 1 kHz PWM, 0-255 (same as ph_simple)
+  ledcAttach(PIN_BASE, 1000, 8);
+  ledcWrite(PIN_ACID, 0);
+  ledcWrite(PIN_BASE, 0);
 
   ledcAttach(PIN_MOTOR, 20000, 10);  // 20 kHz PWM, 0-1023
   ledcWrite(PIN_MOTOR, 0);
