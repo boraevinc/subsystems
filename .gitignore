@@ -1,1 +1,3 @@
 .DS_Store
+# WiFi passwords - copy secrets.example.h to secrets.h locally
+secrets.h

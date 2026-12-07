@@ -23,6 +23,8 @@ Publish to:
 ```
 Clamp to: 25–35 °C, pH 3–7, 500–1500 RPM. The broker is public, so anyone could send a bad value — the ESP32 should never act on one outside these ranges.
 
+A value of **0 means that subsystem is off**, matching `bioreactorControl` (which starts with everything off). The dashboard's **Stop everything** button sends all three as 0.
+
 **telemetry**
 ```json
 {
@@ -38,6 +40,17 @@ Clamp to: 25–35 °C, pH 3–7, 500–1500 RPM. The broker is public, so anyone
 - `setpoints` — the current targets, so each reading can be compared to its target.
 
 Field names are case-sensitive and must match exactly.
+
+## How the Real System Connects
+
+```
+bioreactorControl (Nano ESP32) --UART 115200--> connectivity/esp32_mqtt (ESP32 DevKitC) --MQTT--> dashboard
+```
+
+- `connectivity/esp32_mqtt` turns the Nano's status line (`Temp:…,TempTarget:…,RPM:…`) into the telemetry JSON above, and turns setpoint messages into the Nano's commands (`t 30`, `r 1000`, `p 5`). `bioreactorControl` needs no changes.
+- Wiring: ESP32 GPIO26 ← Nano D1, ESP32 GPIO27 → Nano D0, GND to GND (same as `connectivity/esp32`).
+- Before uploading: install **PicoMQTT** (Library Manager), copy `secrets.example.h` to `secrets.h` and fill in the WiFi details. `secrets.h` is git-ignored.
+- The ESP32's Serial Monitor (115200) shows `WiFi connected`, `MQTT connected`, and every command it forwards.
 
 ## Testing Without Hardware
 
