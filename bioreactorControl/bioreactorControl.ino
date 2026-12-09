@@ -14,7 +14,8 @@
   AND from the ESP32. The status line is sent to both.
     t 30     temperature target in C     (25 to 35,    t 0 = heater off)
     r 1000   stirring target in RPM      (500 to 1500, r 0 = motor off)
-    p 5      pH target                   (3 to 7,      p 0 = pumps off)
+    p 5      pH target                   (4 to 7,      p 0 = pumps off)
+    v 125    liquid in the vessel now, mL (type after emptying / refilling)
     x        everything off
   A value outside the range is moved to the nearest limit.
 */
@@ -35,14 +36,24 @@ const float KI = 5.5;              // stirring: PWM per RPM of error, per second
 // Temperature calibration: two points, like pH. Put the thermistor and a
 // thermometer in cool water, wait, write down "TempRaw" and the thermometer.
 // Repeat in warm water. Until measured, raw = true (no correction).
-const float RAW_LOW  = 29.06, TRUE_LOW  = 28.0;   // cool water: TempRaw, thermometer
-const float RAW_HIGH = 39.91, TRUE_HIGH = 31.3;   // warm water: TempRaw, thermometer
+const float RAW_LOW  = 21.1, TRUE_LOW  = 20.6;   // cool water: TempRaw, thermometer
+const float RAW_HIGH = 31.25, TRUE_HIGH = 31.2;   // warm water: TempRaw, thermometer
 
-const float VOLTS_AT_PH7 = 1.604;   // pH calibration: read "pHVolts" from THIS sketch's
-const float VOLTS_AT_PH4 = 0.240;   // status line (not ph_simple - it scales volts differently)
+const float VOLTS_AT_PH7 = 1.846;   // pH calibration: read "pHVolts" from THIS sketch's
+const float VOLTS_AT_PH4 = 1.641;   // status line (not ph_simple - it scales volts differently)
 const float PH_BAND = 0.2;         // pH: close enough, don't dose
-const int   DOSE_MS = 500;         // how long one squirt runs
 const long  WAIT_MS = 10000;       // time to mix after a squirt
+
+// Squirt size grows with how far off the pH is (bigger error = longer squirt).
+// e.g. 0.5 pH off -> 1000 ms. Always between MIN and MAX.
+const int   DOSE_MS_PER_PH = 2000;
+const int   DOSE_MIN_MS    = 500;
+const int   DOSE_MAX_MS    = 3000;
+
+// Overflow guard. Volume is not measured - it is counted from pump run time.
+const float FLOW_ML_PER_S = 1.0;   // measured with acid_flow.ino
+const float START_ML      = 125;   // liquid in the vessel at power-on
+const float MAX_ML        = 240;   // vessel is 250 mL, keep 10 mL spare
 
 // ---------- Targets (0 = off) ----------
 float tempTarget = 0;
@@ -54,6 +65,8 @@ float temp = 0, tempRaw = 0, rpm = 0, ph = 0, phVolts = 0;
 int   pwm = 0;
 bool  heaterOn = false;
 int   pump = 0;                    // -1 acid, 1 alkali, 0 none (this second)
+float volume = START_ML;           // mL in the vessel (estimated)
+bool  full = false;                // true = dosing stopped, vessel near full
 
 // ---------- Stirring state ----------
 volatile unsigned long pulses = 0; // counted by the interrupt
@@ -121,23 +134,37 @@ float readPH() {
   return 7.0 + (phVolts - VOLTS_AT_PH7) * 3.0 / (VOLTS_AT_PH7 - VOLTS_AT_PH4);
 }
 
+// mL one squirt adds. The two 0.3 s ramps count as roughly 0.3 s at full flow.
+float squirtML(int ms) { return FLOW_ML_PER_S * (ms + 300) / 1000.0; }
+
 // Same as ph_simple: ramp up over 0.3 s, run, ramp down (soft start).
-// Blocks for ~DOSE_MS + 0.6 s. That's fine: the motor keeps its speed and
+// Blocks for ~ms + 0.6 s. That's fine: the motor keeps its speed and
 // the heater keeps its state while the pump runs.
-void squirt(int pin) {
+void squirt(int pin, int ms) {
   for (int i = 1; i <= 10; i++) { ledcWrite(pin, 255 * i / 10); delay(30); }
-  delay(DOSE_MS);
+  delay(ms);
   for (int i = 9; i >= 0; i--)  { ledcWrite(pin, 255 * i / 10); delay(30); }
+  volume += squirtML(ms);
   lastDose = millis();
 }
 
 void phControl() {
   ph = readPH();
   pump = 0;
-  if (phTarget > 0 && millis() - lastDose > WAIT_MS) {
-    if (ph > phTarget + PH_BAND)      { Serial.println("# acid pump activates"); squirt(PIN_ACID); pump = -1; }
-    else if (ph < phTarget - PH_BAND) { Serial.println("# alkali pump activates"); squirt(PIN_BASE); pump = 1; }
+  if (phTarget == 0 || millis() - lastDose <= WAIT_MS) return;
+
+  float error = ph - phTarget;                 // + = too alkaline, - = too acidic
+  if (abs(error) <= PH_BAND) return;           // close enough
+
+  int ms = constrain(abs(error) * DOSE_MS_PER_PH, DOSE_MIN_MS, DOSE_MAX_MS);
+  if (volume + squirtML(ms) > MAX_ML) {        // overflow guard
+    if (!full) Serial.println("# VESSEL FULL - pumps stopped. Empty some, then send v <mL>");
+    full = true;
+    return;
   }
+
+  if (error > 0) { Serial.println("# acid pump activates");   squirt(PIN_ACID, ms); pump = -1; }
+  else           { Serial.println("# alkali pump activates"); squirt(PIN_BASE, ms); pump = 1; }
 }
 
 // ================= SERIAL =================
@@ -151,9 +178,10 @@ void readSerial(Stream &port) {
   float v = line.substring(1).toFloat();
   if      (c == 't') tempTarget = (v <= 0) ? 0 : constrain(v, 25, 35);
   else if (c == 'r') rpmTarget  = (v <= 0) ? 0 : constrain(v, 500, 1500);
-  else if (c == 'p') { phTarget = (v <= 0) ? 0 : constrain(v, 3, 7); lastDose = millis() - WAIT_MS - 1; }  // new target: first squirt right away
+  else if (c == 'p') { phTarget = (v <= 0) ? 0 : constrain(v, 4, 7); lastDose = millis() - WAIT_MS - 1; }  // new target: first squirt right away
+  else if (c == 'v') { volume = constrain(v, 0, MAX_ML); full = false; }
   else if (c == 'x') { tempTarget = 0; rpmTarget = 0; phTarget = 0; }
-  else { port.println("# commands: t <C> | r <RPM> | p <pH> | x"); return; }
+  else { port.println("# commands: t <C> | r <RPM> | p <pH> | v <mL> | x"); return; }
   Serial.print("# got: "); Serial.println(line);   // confirms the command arrived (from USB or ESP32)
 }
 
@@ -168,7 +196,8 @@ void printStatus(Print &out) {
   out.print(",pH:");         out.print(ph, 2);
   out.print(",pHTarget:");   out.print(phTarget, 1);
   out.print(",pHVolts:");    out.print(phVolts, 3);
-  out.print(",Pump:");       out.println(pump);
+  out.print(",Pump:");       out.print(pump);
+  out.print(",Volume:");     out.println(volume, 1);
 }
 
 // ================= MAIN =================
