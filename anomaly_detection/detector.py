@@ -111,8 +111,10 @@ class pHFlag:
             crossed_back = previous < setpoint and ph_max > setpoint + PH_CROSS
             if sensor_jump and direction == "up":
                 self.on = False
+                return True
             elif crossed_back:
                 self.on = False
+                return True
             elif t - self.on_since >= PH_MAX_ON_S:
                 self.on = False
 
@@ -181,6 +183,7 @@ class Detector:
         else:
             self.therm_normal_for = self.therm_normal_for + 1
 
+        therm_report = False
         if not self.therm_on:
             if temp_jump is not None:
                 if temp_jump == self.therm_expect_end:
@@ -205,6 +208,7 @@ class Detector:
             if temp_jump == end_direction:
                 self.therm_on = False
                 self.therm_last_switch = None
+                therm_report = True
             elif self.therm_normal_for >= THERM_RELEASE_S:
                 self.therm_on = False
                 self.therm_last_switch = None
@@ -219,7 +223,7 @@ class Detector:
         # pH flag
         ph_on = self.ph_flag.update(row, self.t)
 
-        return {"therm": self.therm_on, "heater": heater_on, "pH": ph_on}
+        return {"therm": self.therm_on or therm_report, "heater": heater_on, "pH": ph_on}
 
 def opposite(direction):
     """ "up" -> "down", "down" -> "up" """
